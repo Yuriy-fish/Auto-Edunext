@@ -1,0 +1,1193 @@
+// ==UserScript==
+// @name         Auto EduNext v9.5
+// @namespace    http://tampermonkey.net
+// @version      9.5
+// @description  Threaded Gemini Flash-Lite solver with random answer delay (1-5s), rate-limit lock timer/auto-resume, subject/textbook context, wrong-answer decomposition, lesson completion detection, and dual-UI submit
+// @match        https://fsc-edunext.fpt.edu.vn/*
+// @match        https://fu-edunext.fpt.edu.vn/*
+// @grant        GM_xmlhttpRequest
+// @grant        unsafeWindow
+// @connect      generativelanguage.googleapis.com
+// @run-at       document-start
+// ==/UserScript==
+
+(function() {
+    'use strict';
+
+    const GEMINI_API_KEY = "YOUR API KEY HERE";
+
+    // Fast, low-congestion models first; automatically falls back on 503/429
+    const MODEL_CHAIN = [
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-2.5-flash-lite",
+        "gemini-3.8-flash"
+    ];
+    let selectedModel = "auto";      // "auto" uses MODEL_CHAIN, otherwise selected model ID first
+    let availableModels = [];        // Models fetched from Gemini API
+
+    // Core runtime state
+    let isRunning = false;
+    let isBusy = false;
+    let lessonCompleted = false;
+    let autoWipeOnNewConv = true;
+    let currentConversationId = null;
+    let currentSubjectTitle = "";
+    let currentSubjectKey = "";
+    let lastProcessedTaskId = null;
+    let pendingPayload = null;
+    let lastSubmittedText = null;
+
+    // Delay & rate-limit settings
+    let randomDelayEnabled = true;   // Randomize answer delay between min and max
+    let delayMinSec = 1.0;           // 0.0 - 10.0s (step 0.1s)
+    let delayMaxSec = 5.0;           // 0.0 - 10.0s (step 0.1s)
+    let answerDelaySec = 3.0;        // Fixed fallback when random is disabled (0.0 - 10.0s)
+    let autoResumeOnLock = true;     // Pause & resume automatically after lock
+    let lockThresholdSec = 10;       // Trigger final countdown when timer <= this (s)
+    let lockWaitAfterZeroSec = 20;   // Extra seconds to wait after timer reaches 0
+
+    // Timers & rate-limit tracking
+    let readinessTimer = null;
+    let sendDelayTimer = null;
+    let isRateLimited = false;
+    let inFinalCooldown = false;
+    let rateLimitRemaining = 0;      // Main countdown to 0
+    let postZeroRemaining = 0;     // Buffer countdown after 0
+    let rateLimitTicker = null;
+
+    // Gemini conversation history
+    let geminiHistory = [];
+
+    // UI references
+    let statusEl = null;
+    let toggleBtn = null;
+    let resetThreadBtn = null;
+    let autoWipeChk = null;
+    let modelSelect = null;
+    let refreshModelsBtn = null;
+    let modelMetaEl = null;
+    let randomDelayChk = null;
+    let delayMinInput = null;
+    let delayMaxInput = null;
+    let fixedDelayWrap = null;
+    let randomDelayWrap = null;
+    let delaySlider = null;
+    let delayInput = null;
+    let autoResumeChk = null;
+    let thresholdInput = null;
+    let waitAfterZeroInput = null;
+
+    console.log("%c[AutoSolver] 🟢 Auto EduNext v9.5 Network Interceptor hooked at document-start.", "color: #73daca; font-weight: bold;");
+
+    // =========================================================
+    // 1. HOOK REAL PAGE NETWORK (unsafeWindow)
+    // =========================================================
+    const pageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+
+    // Hook Fetch (also parses JSON error payloads like 429 chat_rate_limit_exceeded)
+    const origFetch = pageWindow.fetch;
+    pageWindow.fetch = async function(...args) {
+        const response = await origFetch.apply(this, args);
+        try {
+            const contentType = response.headers.get("content-type") || "";
+            if (contentType.includes("json") || !response.ok) {
+                response.clone().text()
+                    .then(text => {
+                        const trimmed = (text || "").trim();
+                        if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+                            const data = JSON.parse(trimmed);
+                            processNetworkPayload(data, response.status);
+                        }
+                    })
+                    .catch(() => {});
+            }
+        } catch (e) {}
+        return response;
+    };
+
+    // Hook XMLHttpRequest (supports both JSON objects `{` and arrays `[`, including error statuses)
+    const origXhrSend = pageWindow.XMLHttpRequest.prototype.send;
+    pageWindow.XMLHttpRequest.prototype.send = function(...args) {
+        this.addEventListener('load', function() {
+            try {
+                if ((this.responseType === '' || this.responseType === 'text') && this.responseText) {
+                    const trimmed = this.responseText.trim();
+                    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+                        const data = JSON.parse(trimmed);
+                        processNetworkPayload(data, this.status);
+                    }
+                }
+            } catch (e) {}
+        });
+        return origXhrSend.apply(this, args);
+    };
+
+    // =========================================================
+    // 2. FLOATING UI (runs once DOM is ready)
+    // =========================================================
+    function clampDelay(val) {
+        const num = parseFloat(val);
+        if (Number.isNaN(num)) return answerDelaySec;
+        const clamped = Math.min(10, Math.max(0, num));
+        return Math.round(clamped * 10) / 10;
+    }
+
+    function clampNonNegInt(val, fallback) {
+        const num = parseInt(val, 10);
+        if (Number.isNaN(num) || num < 0) return fallback;
+        return num;
+    }
+
+    function getEffectiveDelaySec() {
+        if (!randomDelayEnabled) return answerDelaySec;
+        const min = Math.min(delayMinSec, delayMaxSec);
+        const max = Math.max(delayMinSec, delayMaxSec);
+        const raw = min + Math.random() * (max - min);
+        return Math.round(raw * 10) / 10;
+    }
+
+    function isEligibleModel(model) {
+        if (!model || !model.name) return false;
+        const methods = Array.isArray(model.supportedGenerationMethods) ? model.supportedGenerationMethods : [];
+        if (methods.length > 0 && !methods.includes("generateContent")) return false;
+
+        const id = model.name.replace(/^models\//, "").toLowerCase();
+        const displayName = (model.displayName || "").toLowerCase();
+        const combined = `${id} ${displayName}`;
+
+        if (
+            combined.includes("preview") ||
+            combined.includes("tts") ||
+            combined.includes("text-to-speech") ||
+            combined.includes("text to speech") ||
+            combined.includes("image") ||
+            combined.includes("imagen")
+        ) {
+            return false;
+        }
+        return true;
+    }
+
+    function getActiveModelChain() {
+        if (!selectedModel || selectedModel === "auto") {
+            return MODEL_CHAIN;
+        }
+        return [selectedModel, ...MODEL_CHAIN.filter(m => m !== selectedModel)];
+    }
+
+    function renderModelOptions(models, statusNote = "") {
+        if (!modelSelect) return;
+        const prevValue = selectedModel || modelSelect.value || "auto";
+        modelSelect.innerHTML = "";
+
+        const autoOpt = document.createElement("option");
+        autoOpt.value = "auto";
+        autoOpt.textContent = "Auto (Fallback Chain)";
+        modelSelect.appendChild(autoOpt);
+
+        const list = models.length > 0
+            ? models
+            : MODEL_CHAIN.map(id => ({ id, displayName: id }));
+
+        list.forEach(item => {
+            const opt = document.createElement("option");
+            opt.value = item.id;
+            opt.textContent = item.displayName && item.displayName !== item.id
+                ? `${item.displayName} (${item.id})`
+                : item.id;
+            modelSelect.appendChild(opt);
+        });
+
+        const hasPrev = Array.from(modelSelect.options).some(o => o.value === prevValue);
+        selectedModel = hasPrev ? prevValue : "auto";
+        modelSelect.value = selectedModel;
+
+        if (modelMetaEl) {
+            modelMetaEl.textContent = statusNote || `${list.length} models loaded`;
+        }
+    }
+
+    function fetchGeminiModels() {
+        if (!GEMINI_API_KEY || GEMINI_API_KEY === "YOUR API KEY HERE") {
+            renderModelOptions([], "Set GEMINI_API_KEY to load API models");
+            return;
+        }
+
+        if (modelMetaEl) modelMetaEl.textContent = "Loading models from API...";
+        if (refreshModelsBtn) refreshModelsBtn.disabled = true;
+
+        const collected = [];
+
+        function fetchPage(pageToken = "") {
+            const tokenParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : "";
+            const url = `https://generativelanguage.googleapis.com/v1beta/models?pageSize=100${tokenParam}&key=${encodeURIComponent(GEMINI_API_KEY)}`;
+
+            GM_xmlhttpRequest({
+                method: "GET",
+                url: url,
+                onload: function(response) {
+                    if (response.status !== 200) {
+                        console.warn(`[AutoSolver] Failed to fetch models (${response.status}):`, response.responseText);
+                        if (refreshModelsBtn) refreshModelsBtn.disabled = false;
+                        renderModelOptions([], `API load failed (${response.status}) - using defaults`);
+                        return;
+                    }
+
+                    try {
+                        const data = JSON.parse(response.responseText);
+                        const pageModels = Array.isArray(data.models) ? data.models : [];
+                        collected.push(...pageModels);
+
+                        if (data.nextPageToken) {
+                            fetchPage(data.nextPageToken);
+                            return;
+                        }
+
+                        const filtered = collected
+                            .filter(isEligibleModel)
+                            .map(m => ({
+                                id: m.name.replace(/^models\//, ""),
+                                displayName: (m.displayName || "").trim()
+                            }))
+                            .sort((a, b) => a.id.localeCompare(b.id));
+
+                        availableModels = filtered;
+                        if (refreshModelsBtn) refreshModelsBtn.disabled = false;
+                        renderModelOptions(filtered, `${filtered.length} models from API`);
+                        console.log(`[AutoSolver] 🤖 Loaded ${filtered.length} eligible models from Gemini API.`);
+                    } catch (e) {
+                        console.error("[AutoSolver] Model list parse error:", e);
+                        if (refreshModelsBtn) refreshModelsBtn.disabled = false;
+                        renderModelOptions([], "Parse error - using defaults");
+                    }
+                },
+                onerror: function(err) {
+                    console.error("[AutoSolver] Model list network error:", err);
+                    if (refreshModelsBtn) refreshModelsBtn.disabled = false;
+                    renderModelOptions([], "Network error - using defaults");
+                }
+            });
+        }
+
+        fetchPage();
+    }
+
+    function initUI() {
+        if (document.getElementById("edunext-free-solver-ui")) return;
+
+        const box = document.createElement('div');
+        box.id = "edunext-free-solver-ui";
+        box.style = 'position:fixed;bottom:80px;right:20px;z-index:2147483647 !important;padding:14px;background:#1a1b26;color:#a9b1d6;border:2px solid #7aa2f7;border-radius:10px;font-family:sans-serif;box-shadow: 0 4px 20px rgba(0,0,0,0.6);width:265px;font-size:12px;';
+        box.innerHTML = `
+            <div id="edunext-drag-handle" title="Drag to move" style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:8px;cursor:grab;user-select:none;touch-action:none;">
+                <h4 style="margin:0;color:#ff9e64;font-size:14px;line-height:1.2;">🔓 Auto EduNext v9.5</h4>
+                <button id="edunext-minimize-btn" title="Minimize" style="flex-shrink:0;width:22px;height:22px;padding:0;background:#24283b;color:#c0caf5;border:1px solid #414868;border-radius:6px;font-size:14px;line-height:1;cursor:pointer;display:flex;align-items:center;justify-content:center;">−</button>
+            </div>
+            <p id="edunext-status" style="font-size:11px;margin:0 0 10px 0;color:#9aa5ce;word-break:break-word;">Status: Stopped</p>
+            <button id="edunext-toggle-btn" style="width:100%;padding:9px;background:#f7768e;color:#1a1b26;border:none;border-radius:6px;font-weight:bold;cursor:pointer;margin-bottom:10px;">Start Auto Solver</button>
+
+            <div style="margin-bottom:10px;padding:8px;background:#24283b;border-radius:6px;border:1px solid #3b4261;">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;gap:6px;">
+                    <span style="font-size:11px;color:#c0caf5;">AI Model:</span>
+                    <button id="edunext-refresh-models-btn" type="button" title="Reload models from API" style="padding:1px 6px;background:#1a1b26;color:#7aa2f7;border:1px solid #565f89;border-radius:4px;font-size:10px;cursor:pointer;">↻ Refresh</button>
+                </div>
+                <select id="edunext-model-select" style="width:100%;padding:4px 6px;background:#1a1b26;color:#73daca;border:1px solid #565f89;border-radius:4px;font-size:11px;outline:none;cursor:pointer;">
+                    <option value="auto">Auto (Fallback Chain)</option>
+                </select>
+                <div id="edunext-model-meta" style="margin-top:4px;font-size:10px;color:#7aa2f7;">Loading models...</div>
+            </div>
+
+            <div style="margin-bottom:10px;padding:8px;background:#24283b;border-radius:6px;border:1px solid #3b4261;">
+                <label style="display:flex;align-items:center;gap:6px;font-size:11px;margin:0 0 6px 0;color:#c0caf5;cursor:pointer;user-select:none;">
+                    <input id="edunext-random-delay-chk" type="checkbox" checked style="cursor:pointer;accent-color:#7aa2f7;" />
+                    Random answer delay (s)
+                </label>
+                <div id="edunext-random-delay-wrap" style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                    <span style="font-size:11px;color:#a9b1d6;">Min:</span>
+                    <input id="edunext-delay-min-input" type="number" min="0" max="10" step="0.1" value="1.0"
+                           style="width:54px;padding:2px 5px;background:#1a1b26;color:#73daca;border:1px solid #565f89;border-radius:4px;font-size:11px;text-align:right;" />
+                    <span style="font-size:11px;color:#a9b1d6;">Max:</span>
+                    <input id="edunext-delay-max-input" type="number" min="0" max="10" step="0.1" value="5.0"
+                           style="width:54px;padding:2px 5px;background:#1a1b26;color:#73daca;border:1px solid #565f89;border-radius:4px;font-size:11px;text-align:right;" />
+                </div>
+                <div id="edunext-fixed-delay-wrap" style="display:none;">
+                    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+                        <span style="font-size:11px;color:#c0caf5;">Fixed delay (s):</span>
+                        <input id="edunext-delay-input" type="number" min="0" max="10" step="0.1" value="3.0"
+                               style="width:58px;padding:2px 5px;background:#1a1b26;color:#73daca;border:1px solid #565f89;border-radius:4px;font-size:11px;text-align:right;" />
+                    </div>
+                    <input id="edunext-delay-slider" type="range" min="0" max="10" step="0.1" value="3.0"
+                           style="width:100%;cursor:pointer;accent-color:#7aa2f7;" />
+                </div>
+            </div>
+
+            <label style="display:flex;align-items:center;gap:6px;font-size:11px;margin:0 0 8px 0;color:#c0caf5;cursor:pointer;user-select:none;">
+                <input id="edunext-autowipe-chk" type="checkbox" checked style="cursor:pointer;accent-color:#7aa2f7;" />
+                Auto-wipe on new lesson
+            </label>
+
+            <button id="edunext-reset-btn" style="width:100%;padding:6px;background:#24283b;color:#7aa2f7;border:1px solid #414868;border-radius:6px;font-size:11px;cursor:pointer;margin-bottom:8px;">Reset Thread (0 msgs)</button>
+
+            <details style="background:#24283b;border:1px solid #3b4261;border-radius:6px;padding:6px 8px;">
+                <summary style="font-size:11px;color:#e0af68;cursor:pointer;user-select:none;font-weight:bold;">⚙️ Advanced (Rate Limit)</summary>
+                <div style="margin-top:8px;display:flex;flex-direction:column;gap:6px;">
+                    <label style="display:flex;align-items:center;gap:6px;font-size:11px;color:#c0caf5;cursor:pointer;user-select:none;">
+                        <input id="edunext-autoresume-chk" type="checkbox" checked style="cursor:pointer;accent-color:#7aa2f7;" />
+                        Auto-resume after lock
+                    </label>
+                    <div style="display:flex;justify-content:space-between;align-items:center;">
+                        <span style="font-size:11px;color:#a9b1d6;">Timer threshold (s):</span>
+                        <input id="edunext-threshold-input" type="number" min="0" max="3600" step="1" value="10"
+                               style="width:58px;padding:2px 5px;background:#1a1b26;color:#e0af68;border:1px solid #565f89;border-radius:4px;font-size:11px;text-align:right;" />
+                    </div>
+                    <div style="display:flex;justify-content:space-between;align-items:center;">
+                        <span style="font-size:11px;color:#a9b1d6;">Wait after 0s (s):</span>
+                        <input id="edunext-waitafter-input" type="number" min="0" max="3600" step="1" value="20"
+                               style="width:58px;padding:2px 5px;background:#1a1b26;color:#e0af68;border:1px solid #565f89;border-radius:4px;font-size:11px;text-align:right;" />
+                    </div>
+                </div>
+            </details>
+
+            <button id="edunext-tbu-btn" type="button" style="width:100%;padding:6px;margin-top:8px;background:#24283b;color:#a9b1d6;border:1px solid #414868;border-radius:6px;font-size:11px;cursor:pointer;">To be updated</button>
+        `;
+        document.body.appendChild(box);
+
+        // Minimized floating circle ("AE")
+        const bubble = document.createElement('button');
+        bubble.id = 'edunext-minimized-bubble';
+        bubble.type = 'button';
+        bubble.title = 'Open Auto EduNext v9.5';
+        bubble.innerText = 'AE';
+        bubble.style = 'position:fixed;bottom:80px;right:20px;z-index:2147483647 !important;width:48px;height:48px;border-radius:50%;background:#1a1b26;color:#ff9e64;border:2px solid #7aa2f7;font-family:sans-serif;font-weight:bold;font-size:15px;letter-spacing:0.5px;box-shadow:0 4px 16px rgba(0,0,0,0.6);cursor:pointer;display:none;align-items:center;justify-content:center;padding:0;user-select:none;';
+        document.body.appendChild(bubble);
+
+        const minimizeBtn = document.getElementById('edunext-minimize-btn');
+        minimizeBtn.addEventListener('click', () => {
+            box.style.display = 'none';
+            bubble.style.display = 'flex';
+        });
+        bubble.addEventListener('click', () => {
+            bubble.style.display = 'none';
+            box.style.display = 'block';
+        });
+
+        // Drag window by top header bar
+        const dragHandle = document.getElementById('edunext-drag-handle');
+        let isDragging = false;
+        let dragOffsetX = 0;
+        let dragOffsetY = 0;
+
+        function clampBoxPosition(left, top) {
+            const maxLeft = Math.max(0, window.innerWidth - box.offsetWidth);
+            const maxTop = Math.max(0, window.innerHeight - box.offsetHeight);
+            return {
+                left: Math.min(maxLeft, Math.max(0, left)),
+                top: Math.min(maxTop, Math.max(0, top))
+            };
+        }
+
+        dragHandle.addEventListener('pointerdown', (e) => {
+            if (e.button !== 0 || e.target.closest('button')) return;
+            const rect = box.getBoundingClientRect();
+            isDragging = true;
+            dragOffsetX = e.clientX - rect.left;
+            dragOffsetY = e.clientY - rect.top;
+            box.style.left = `${rect.left}px`;
+            box.style.top = `${rect.top}px`;
+            box.style.right = 'auto';
+            box.style.bottom = 'auto';
+            dragHandle.style.cursor = 'grabbing';
+            e.preventDefault();
+        });
+
+        window.addEventListener('pointermove', (e) => {
+            if (!isDragging) return;
+            const pos = clampBoxPosition(e.clientX - dragOffsetX, e.clientY - dragOffsetY);
+            box.style.left = `${pos.left}px`;
+            box.style.top = `${pos.top}px`;
+        });
+
+        function stopDragging() {
+            if (!isDragging) return;
+            isDragging = false;
+            dragHandle.style.cursor = 'grab';
+        }
+
+        window.addEventListener('pointerup', stopDragging);
+        window.addEventListener('pointercancel', stopDragging);
+        window.addEventListener('resize', () => {
+            if (!box.style.left || box.style.display === 'none') return;
+            const rect = box.getBoundingClientRect();
+            const pos = clampBoxPosition(rect.left, rect.top);
+            box.style.left = `${pos.left}px`;
+            box.style.top = `${pos.top}px`;
+        });
+
+        function syncBubbleAccent() {
+            bubble.style.borderColor = isRunning ? '#73daca' : '#7aa2f7';
+        }
+
+        statusEl = document.getElementById('edunext-status');
+        toggleBtn = document.getElementById('edunext-toggle-btn');
+        resetThreadBtn = document.getElementById('edunext-reset-btn');
+        autoWipeChk = document.getElementById('edunext-autowipe-chk');
+        modelSelect = document.getElementById('edunext-model-select');
+        refreshModelsBtn = document.getElementById('edunext-refresh-models-btn');
+        modelMetaEl = document.getElementById('edunext-model-meta');
+        randomDelayChk = document.getElementById('edunext-random-delay-chk');
+        delayMinInput = document.getElementById('edunext-delay-min-input');
+        delayMaxInput = document.getElementById('edunext-delay-max-input');
+        randomDelayWrap = document.getElementById('edunext-random-delay-wrap');
+        fixedDelayWrap = document.getElementById('edunext-fixed-delay-wrap');
+        delaySlider = document.getElementById('edunext-delay-slider');
+        delayInput = document.getElementById('edunext-delay-input');
+        autoResumeChk = document.getElementById('edunext-autoresume-chk');
+        thresholdInput = document.getElementById('edunext-threshold-input');
+        waitAfterZeroInput = document.getElementById('edunext-waitafter-input');
+
+        const tbuBtn = document.getElementById('edunext-tbu-btn');
+        tbuBtn.addEventListener('click', () => {
+            window.open('https://www.youtube.com/watch?v=dQw4w9WgXcQ', '_blank', 'noopener,noreferrer');
+        });
+
+        modelSelect.addEventListener('change', (e) => {
+            selectedModel = e.target.value || "auto";
+            console.log(`[AutoSolver] 🤖 Selected AI model: ${selectedModel}`);
+        });
+
+        refreshModelsBtn.addEventListener('click', () => {
+            fetchGeminiModels();
+        });
+
+        fetchGeminiModels();
+
+        // Start / Stop button
+        toggleBtn.addEventListener('click', () => {
+            isRunning = !isRunning;
+            console.log(`%c[AutoSolver] Toggle: isRunning = ${isRunning}`, "color: #e0af68;");
+            if (isRunning) {
+                lessonCompleted = false;
+                clearRateLimitState();
+                toggleBtn.innerHTML = 'Stop Auto Solver';
+                toggleBtn.style.background = '#73daca';
+                setStatus('Listening to network...');
+                if (pendingPayload) {
+                    const cached = pendingPayload;
+                    pendingPayload = null;
+                    handleSuccessPayload(cached);
+                }
+            } else {
+                stopAllTimers();
+                clearRateLimitState();
+                isBusy = false;
+                toggleBtn.innerHTML = 'Start Auto Solver';
+                toggleBtn.style.background = '#f7768e';
+                setStatus('Status: Stopped');
+            }
+            syncBubbleAccent();
+        });
+
+        // Random delay toggle
+        randomDelayChk.addEventListener('change', (e) => {
+            randomDelayEnabled = e.target.checked;
+            randomDelayWrap.style.display = randomDelayEnabled ? 'flex' : 'none';
+            fixedDelayWrap.style.display = randomDelayEnabled ? 'none' : 'block';
+            console.log(`[AutoSolver] 🎲 Random delay: ${randomDelayEnabled} (${delayMinSec.toFixed(1)}s - ${delayMaxSec.toFixed(1)}s)`);
+        });
+
+        // Random delay min/max inputs
+        function syncRandomDelayBounds() {
+            let min = clampDelay(delayMinInput.value);
+            let max = clampDelay(delayMaxInput.value);
+            if (min > max) [min, max] = [max, min];
+            delayMinSec = min;
+            delayMaxSec = max;
+            delayMinInput.value = delayMinSec.toFixed(1);
+            delayMaxInput.value = delayMaxSec.toFixed(1);
+            console.log(`[AutoSolver] 🎲 Random delay range set to ${delayMinSec.toFixed(1)}s - ${delayMaxSec.toFixed(1)}s`);
+        }
+
+        delayMinInput.addEventListener('change', syncRandomDelayBounds);
+        delayMaxInput.addEventListener('change', syncRandomDelayBounds);
+
+        // Slider -> Input box sync (fixed delay mode)
+        delaySlider.addEventListener('input', (e) => {
+            answerDelaySec = clampDelay(e.target.value);
+            delayInput.value = answerDelaySec.toFixed(1);
+        });
+
+        // Input box -> Slider sync (live update when valid, strict clamp on blur/change)
+        delayInput.addEventListener('input', (e) => {
+            const raw = e.target.value;
+            if (raw === "" || raw === ".") return;
+            const parsed = parseFloat(raw);
+            if (!Number.isNaN(parsed)) {
+                const clamped = clampDelay(parsed);
+                answerDelaySec = clamped;
+                delaySlider.value = clamped.toFixed(1);
+                if (parsed > 10 || parsed < 0) {
+                    delayInput.value = clamped.toFixed(1);
+                }
+            }
+        });
+
+        delayInput.addEventListener('change', (e) => {
+            answerDelaySec = clampDelay(e.target.value);
+            delayInput.value = answerDelaySec.toFixed(1);
+            delaySlider.value = answerDelaySec.toFixed(1);
+            console.log(`[AutoSolver] ⏱️ Answer delay set to ${answerDelaySec.toFixed(1)}s`);
+        });
+
+        // Auto-wipe checkbox
+        autoWipeChk.addEventListener('change', (e) => {
+            autoWipeOnNewConv = e.target.checked;
+            console.log(`%c[AutoSolver] Auto-wipe on new conversation: ${autoWipeOnNewConv}`, "color: #7aa2f7;");
+        });
+
+        // Reset Thread button
+        resetThreadBtn.addEventListener('click', () => {
+            geminiHistory = [];
+            updateThreadBadge();
+            console.log("%c[AutoSolver] 🧹 Manually cleared Gemini thread.", "color: #bb9af7;");
+            setStatus('Thread cleared.');
+        });
+
+        // Advanced rate-limit settings
+        autoResumeChk.addEventListener('change', (e) => {
+            autoResumeOnLock = e.target.checked;
+            console.log(`[AutoSolver] Auto-resume after lock: ${autoResumeOnLock}`);
+        });
+
+        thresholdInput.addEventListener('change', (e) => {
+            lockThresholdSec = clampNonNegInt(e.target.value, 10);
+            thresholdInput.value = String(lockThresholdSec);
+            console.log(`[AutoSolver] Lock timer threshold set to ${lockThresholdSec}s`);
+        });
+
+        waitAfterZeroInput.addEventListener('change', (e) => {
+            lockWaitAfterZeroSec = clampNonNegInt(e.target.value, 20);
+            waitAfterZeroInput.value = String(lockWaitAfterZeroSec);
+            console.log(`[AutoSolver] Post-zero wait set to ${lockWaitAfterZeroSec}s`);
+        });
+    }
+
+    if (document.body) {
+        initUI();
+    } else {
+        window.addEventListener('DOMContentLoaded', initUI);
+    }
+
+    // Fun status messages
+    const DELAY_STATUS_TEMPLATES = [
+        (t) => `Hydration break (${t}s)`,
+        (t) => `Sleeping (${t}s)`,
+        (t) => `Resting (${t}s)`
+    ];
+
+    const PROCESSING_STATUS_MSGS = [
+        'EduNext is thinking...',
+        'Activating 15 neurons...',
+        'Loading Doom and Despair...'
+    ];
+
+    let currentProcessingMsg = null;
+
+    function pickRandom(list) {
+        return list[Math.floor(Math.random() * list.length)];
+    }
+
+    function setStatus(msg) {
+        if (msg !== currentProcessingMsg) currentProcessingMsg = null;
+        if (statusEl) statusEl.innerText = msg;
+    }
+
+    function updateThreadBadge() {
+        if (resetThreadBtn) {
+            resetThreadBtn.innerText = `Reset Thread (${geminiHistory.length} msgs)`;
+        }
+    }
+
+    function stopAllTimers() {
+        if (readinessTimer) {
+            clearTimeout(readinessTimer);
+            readinessTimer = null;
+        }
+        if (sendDelayTimer) {
+            clearTimeout(sendDelayTimer);
+            sendDelayTimer = null;
+        }
+    }
+
+    // =========================================================
+    // 3. RATE-LIMIT LOCK HANDLER (`chat_rate_limit_exceeded`)
+    // =========================================================
+    function clearRateLimitState() {
+        if (rateLimitTicker) {
+            clearInterval(rateLimitTicker);
+            rateLimitTicker = null;
+        }
+        isRateLimited = false;
+        inFinalCooldown = false;
+        rateLimitRemaining = 0;
+        postZeroRemaining = 0;
+    }
+
+    function isRateLimitPayload(data) {
+        if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+        return data.error_code === "chat_rate_limit_exceeded" ||
+               data.detail?.code === "chat_rate_limit_exceeded";
+    }
+
+    function handleRateLimitLocked(data) {
+        const rawRetry = data.detail?.retry_after_seconds ?? data.retry_after_seconds;
+        const retrySec = typeof rawRetry === 'number' && !Number.isNaN(rawRetry) ? Math.max(0, Math.ceil(rawRetry)) : 60;
+
+        // Immediately stop any active pending sends
+        stopAllTimers();
+        isBusy = false;
+
+        console.warn(`%c[AutoSolver] 🔒 Rate limit detected! retry_after_seconds = ${retrySec}s`, "color: #f7768e; font-weight: bold;");
+
+        if (!isRunning) {
+            setStatus(`🔒 Locked (${retrySec}s) - Stopped`);
+            return;
+        }
+
+        // If user disabled auto-resume, hard-stop the script cleanly
+        if (!autoResumeOnLock) {
+            isRunning = false;
+            clearRateLimitState();
+            if (toggleBtn) {
+                toggleBtn.innerHTML = 'Start Auto Solver';
+                toggleBtn.style.background = '#f7768e';
+            }
+            setStatus(`🔒 Locked (${retrySec}s) - Stopped`);
+            return;
+        }
+
+        // Sync countdown timer with the latest red-X response unless we already crossed the threshold into final cooldown
+        if (!isRateLimited) {
+            isRateLimited = true;
+            inFinalCooldown = retrySec <= lockThresholdSec;
+            rateLimitRemaining = retrySec;
+            postZeroRemaining = lockWaitAfterZeroSec;
+            startRateLimitTicker();
+        } else if (!inFinalCooldown || retrySec > lockThresholdSec + 5) {
+            // Keep synced to the latest red-X packet (and reset if a fresh larger lock occurs)
+            rateLimitRemaining = retrySec;
+            if (retrySec <= lockThresholdSec) {
+                inFinalCooldown = true;
+                postZeroRemaining = lockWaitAfterZeroSec;
+            } else {
+                inFinalCooldown = false;
+            }
+        }
+
+        updateLockStatusText();
+    }
+
+    function updateLockStatusText() {
+        if (!isRateLimited) return;
+        if (rateLimitRemaining > 0) {
+            const phase = inFinalCooldown ? "Final countdown" : "Locked";
+            setStatus(`🔒 ${phase}: ${rateLimitRemaining}s (+${lockWaitAfterZeroSec}s)`);
+        } else {
+            setStatus(`⏳ Lock at 0s -> sending in ${postZeroRemaining}s...`);
+        }
+    }
+
+    function startRateLimitTicker() {
+        if (rateLimitTicker) clearInterval(rateLimitTicker);
+
+        rateLimitTicker = setInterval(() => {
+            if (!isRunning || !isRateLimited) {
+                clearRateLimitState();
+                return;
+            }
+
+            if (rateLimitRemaining > 0) {
+                rateLimitRemaining -= 1;
+                if (!inFinalCooldown && rateLimitRemaining <= lockThresholdSec) {
+                    inFinalCooldown = true;
+                    postZeroRemaining = lockWaitAfterZeroSec;
+                    console.log(`%c[AutoSolver] ⏱️ Lock timer reached threshold (${lockThresholdSec}s). Will wait ${rateLimitRemaining}s to 0 + ${postZeroRemaining}s buffer.`, "color: #e0af68;");
+                }
+                updateLockStatusText();
+                return;
+            }
+
+            // Main timer reached 0 -> count down the configured post-zero wait
+            if (postZeroRemaining > 0) {
+                postZeroRemaining -= 1;
+                updateLockStatusText();
+                return;
+            }
+
+            // Cooldown + post-zero wait fully elapsed -> resume!
+            console.log("%c[AutoSolver] 🔓 Cooldown complete! Resuming...", "color: #9ece6a; font-weight: bold;");
+            clearRateLimitState();
+
+            if (!isRunning || lessonCompleted) return;
+
+            if (lastSubmittedText) {
+                const retryText = lastSubmittedText;
+                console.log(`[AutoSolver] 🔁 Resending blocked message: "${retryText.substring(0, 60)}..."`);
+                isBusy = true;
+                setStatus('Resending after cooldown...');
+                injectAndSubmitAnswer(retryText);
+            } else {
+                setStatus('Unlocked! Listening...');
+            }
+        }, 1000);
+    }
+
+    // =========================================================
+    // 4. SUBJECT & TEXTBOOK SYSTEM INSTRUCTION BUILDER
+    // =========================================================
+    function expandTextbookName(subjectTitle) {
+        if (!subjectTitle) return "";
+        const upper = subjectTitle.toUpperCase();
+        if (upper.includes("KNTT")) return `${subjectTitle} (Bộ sách Kết nối tri thức với cuộc sống - NXB Giáo dục Việt Nam)`;
+        if (upper.includes("CTST")) return `${subjectTitle} (Bộ sách Chân trời sáng tạo - NXB Giáo dục Việt Nam)`;
+        if (upper.includes("CD") || upper.includes("CÁNH DIỀU")) return `${subjectTitle} (Bộ sách Cánh Diều)`;
+        return subjectTitle;
+    }
+
+    function buildSystemInstruction() {
+        const subjectInfo = expandTextbookName(currentSubjectTitle) || currentSubjectKey || "Chương trình THPT Việt Nam";
+        return [
+            `Bạn là một học sinh THPT tại Việt Nam đang làm bài tập trên nền tảng EduNext.`,
+            `LƯU Ý QUAN TRỌNG VỀ MÔN HỌC VÀ SÁCH GIÁO KHOA: Môn học và bộ sách hiện tại là "${subjectInfo}".`,
+            `Hãy bám sát tuyệt đối kiến thức, thuật ngữ chuyên môn, định nghĩa và cách diễn đạt chuẩn trong sách giáo khoa này (Chương trình GDPT 2018 của Việt Nam).`,
+            `Trả lời ngắn gọn, trực tiếp, chính xác và tự nhiên bằng tiếng Việt (không viết lời mở đầu thừa, không cần tiêu đề rườm rà trừ khi câu hỏi yêu cầu trình bày nhiều ý).`,
+            `Các câu hỏi và phản hồi trong buổi học này nằm trong cùng một luồng hội thoại—hãy sử dụng ngữ cảnh từ các câu trước nếu câu hỏi mới có liên quan.`,
+            `Khi có phản hồi sửa lỗi (question_decomposition) kèm các ý nhỏ (sub_problems), hãy đọc kỹ lỗi sai đã bị chỉ ra, trả lời đầy đủ tất cả các ý nhỏ được gợi ý và tổng hợp thành một câu trả lời hoàn chỉnh, đúng trọng tâm câu hỏi gốc.`
+        ].join("\n");
+    }
+
+    // =========================================================
+    // 5. STATE MACHINE FOR EDUNEXT NETWORK PAYLOADS
+    // =========================================================
+    function processNetworkPayload(data, httpStatus = 200) {
+        if (!data || typeof data !== 'object') return;
+
+        // STATE -1: Rate-limit lock (`chat_rate_limit_exceeded` red X)
+        if (isRateLimitPayload(data)) {
+            handleRateLimitLocked(data);
+            return;
+        }
+
+        // Ignore other HTTP error payloads
+        if (httpStatus >= 400) return;
+
+        // STATE 0: Check `structure-progress` array for lesson completion
+        if (Array.isArray(data)) {
+            const progressItem = data.find(item =>
+                item &&
+                typeof item === 'object' &&
+                typeof item.completed_structure_count === 'number' &&
+                typeof item.total_structure_count === 'number'
+            );
+            if (progressItem) {
+                const { completed_structure_count, total_structure_count, lesson_id } = progressItem;
+                console.log(`[AutoSolver] 📊 Progress (${lesson_id}): ${completed_structure_count}/${total_structure_count}`);
+
+                if (total_structure_count > 0 && completed_structure_count >= total_structure_count) {
+                    handleLessonCompleted();
+                } else {
+                    lessonCompleted = false;
+                }
+            }
+            return;
+        }
+
+        // Must look like an EduNext chat task payload
+        const hasTaskFields = Boolean(data.conversation_id || data.task_id || data.metadata?.chat_task_id);
+        if (!hasTaskFields) return;
+
+        // Track subject/book metadata whenever seen
+        if (data.metadata?.subject_title) currentSubjectTitle = data.metadata.subject_title.trim();
+        if (data.metadata?.subject_key) currentSubjectKey = data.metadata.subject_key.trim();
+
+        // STATE 1: Ignore repeated "processing" polling spam
+        if (data.status === "processing") {
+            if (isRunning && !isBusy && !lessonCompleted && !isRateLimited) {
+                if (!currentProcessingMsg) {
+                    currentProcessingMsg = pickRandom(PROCESSING_STATUS_MSGS);
+                }
+                setStatus(currentProcessingMsg);
+            }
+            return;
+        }
+        currentProcessingMsg = null;
+
+        // Only act on completed task payloads
+        if (data.status !== "success") return;
+
+        // Deduplicate by task_id / next_turn_token
+        const taskId = data.task_id || data.metadata?.chat_task_id || data.metadata?.next_turn_token;
+        if (taskId && taskId === lastProcessedTaskId) return;
+
+        // A valid success means our last submitted message went through
+        lastSubmittedText = null;
+
+        // If user hasn't clicked Start yet or currently locked, hold the latest completed payload
+        if (!isRunning || isRateLimited) {
+            pendingPayload = data;
+            console.log("[AutoSolver] Captured completed payload while paused/locked.");
+            return;
+        }
+
+        handleSuccessPayload(data);
+    }
+
+    function handleLessonCompleted() {
+        stopAllTimers();
+        clearRateLimitState();
+        pendingPayload = null;
+        lastSubmittedText = null;
+        isBusy = false;
+
+        if (lessonCompleted) return;
+        lessonCompleted = true;
+
+        console.log("%c[AutoSolver] 🏆 Lesson completed! Stopping auto-send and writing 'gg'.", "color: #9ece6a; font-weight: bold;");
+        if (isRunning) {
+            setStatus('🏆 Lesson completed! (gg)');
+            setTimeout(() => {
+                setTextareaValue("gg");
+            }, 500);
+        }
+    }
+
+    function buildDecompositionBlock(decomp) {
+        if (!decomp || typeof decomp !== 'object') return "";
+
+        const sections = [];
+        const appendMsg = typeof decomp.append_message === 'string' ? decomp.append_message.trim() : "";
+        const subProblems = Array.isArray(decomp.sub_problems) ? decomp.sub_problems : [];
+        const summary = typeof decomp.summary === 'string' ? decomp.summary.trim() : "";
+
+        if (appendMsg) {
+            sections.push(`Nhận xét lỗi sai từ hệ thống:\n${appendMsg}`);
+        }
+
+        if (subProblems.length > 0) {
+            const items = subProblems
+                .map((sp, i) => {
+                    const title = typeof sp?.title === 'string' ? sp.title.trim() : "";
+                    const desc = typeof sp?.description === 'string' ? sp.description.trim() : "";
+                    if (!title && !desc) return null;
+                    return `${i + 1}. ${title}${title && desc ? ": " : ""}${desc}`;
+                })
+                .filter(Boolean);
+
+            if (items.length > 0) {
+                sections.push(`Các ý nhỏ cần làm rõ / trả lời đủ:\n${items.join("\n")}`);
+            }
+        }
+
+        if (summary) {
+            sections.push(`Trọng tâm cần tập trung:\n${summary}`);
+        }
+
+        return sections.join("\n\n");
+    }
+
+    function handleSuccessPayload(data) {
+        const taskId = data.task_id || data.metadata?.chat_task_id || data.metadata?.next_turn_token;
+        if (taskId) lastProcessedTaskId = taskId;
+
+        // Handle conversation_id change according to the auto-wipe toggle
+        if (data.conversation_id && data.conversation_id !== currentConversationId) {
+            const isSwitch = currentConversationId !== null;
+            currentConversationId = data.conversation_id;
+            lessonCompleted = false;
+
+            if (isSwitch && autoWipeOnNewConv) {
+                geminiHistory = [];
+                updateThreadBadge();
+                console.log(`%c[AutoSolver] 🔄 New lesson conversation (${currentConversationId}). Auto-wiped Gemini thread.`, "color: #bb9af7;");
+            } else {
+                console.log(`%c[AutoSolver] 📌 Conversation (${currentConversationId}). Keeping thread (${geminiHistory.length} msgs).`, "color: #bb9af7;");
+            }
+        }
+
+        if (lessonCompleted || isRateLimited) {
+            console.log("[AutoSolver] Lesson completed or rate-limited; skipping payload.");
+            return;
+        }
+
+        const questionText = data.metadata?.question_block?.content?.trim() || "";
+        const decompText = buildDecompositionBlock(data.metadata?.question_decomposition);
+        const flowStatus = (data.metadata?.flow_status || "").toUpperCase();
+        const subjectLabel = expandTextbookName(currentSubjectTitle) || currentSubjectKey || "Không rõ môn";
+
+        // STATE 2A: Wrong Answer Retry with Question Decomposition
+        if (decompText) {
+            console.log(`%c[AutoSolver] 🔁 RETRY / DECOMPOSITION (${currentSubjectTitle || "N/A"}):\n${decompText}`, "color: #ff9e64; font-weight: bold;");
+
+            const promptParts = [
+                `[Môn học & Sách giáo khoa: ${subjectLabel}]`,
+                `Câu trả lời trước chưa chính xác hoặc chưa đủ ý. Hãy trả lời lại cho đúng.`
+            ];
+            if (questionText) {
+                promptParts.push(`Câu hỏi:\n${questionText}`);
+            }
+            promptParts.push(decompText);
+            promptParts.push(`Hãy viết câu trả lời sửa đổi hoàn chỉnh, trực tiếp, chính xác theo đúng kiến thức sách giáo khoa, khắc phục nhận xét trên và bao quát đầy đủ tất cả các ý nhỏ.`);
+
+            isBusy = true;
+            setStatus('Summoning answer...');
+            askGemini(promptParts.join("\n\n"), 0);
+            return;
+        }
+
+        // STATE 2B: Normal Exercise Question
+        if (questionText) {
+            console.log(`%c[AutoSolver] 🎯 QUESTION (${currentSubjectTitle || "N/A"}): "${questionText}"`, "color: #2ac3de; font-weight: bold;");
+
+            const promptText = `[Môn học & Sách giáo khoa: ${subjectLabel}]\nCâu hỏi: ${questionText}\n\nTrả lời ngắn gọn, chính xác, trực tiếp bằng tiếng Việt theo đúng kiến thức sách giáo khoa trên.`;
+
+            isBusy = true;
+            setStatus('Summoning answer...');
+            askGemini(promptText, 0);
+            return;
+        }
+
+        // Stop if metadata explicitly indicates completion
+        if (["COMPLETED", "FINISHED", "DONE", "END", "SUMMARY"].includes(flowStatus)) {
+            handleLessonCompleted();
+            return;
+        }
+
+        // STATE 3: Structure Transition / Readiness Screen (wait 2s so `structure-progress` can cancel if lesson ended)
+        console.log("[AutoSolver] 📖 Structure / Readiness payload detected (no question_block). Scheduling 'Sẵn sàng'. Raw:", data);
+        isBusy = true;
+        setStatus('Structure ready -> sending Sẵn sàng...');
+        if (readinessTimer) clearTimeout(readinessTimer);
+        readinessTimer = setTimeout(() => {
+            readinessTimer = null;
+            if (!isRunning || lessonCompleted || isRateLimited) {
+                isBusy = false;
+                return;
+            }
+            injectAndSubmitAnswer("Sẵn sàng");
+        }, 2000);
+    }
+
+    // =========================================================
+    // 6. GEMINI API CALL (THREADED + SYSTEM INSTRUCTION + FALLBACK)
+    // =========================================================
+    function askGemini(promptText, modelIndex = 0) {
+        if (lessonCompleted || isRateLimited || !isRunning) {
+            isBusy = false;
+            return;
+        }
+
+        const chain = getActiveModelChain();
+        const model = chain[modelIndex];
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GEMINI_API_KEY}`;
+
+        // Only append user prompt once on the first model attempt
+        if (modelIndex === 0) {
+            geminiHistory.push({
+                role: "user",
+                parts: [{ text: promptText }]
+            });
+            updateThreadBadge();
+        }
+
+        const payload = {
+            systemInstruction: {
+                parts: [{ text: buildSystemInstruction() }]
+            },
+            contents: geminiHistory
+        };
+
+        console.log(`[AutoSolver] Calling ${model} (thread length: ${geminiHistory.length})...`);
+        setStatus('Summoning answer...');
+
+        GM_xmlhttpRequest({
+            method: "POST",
+            url: url,
+            headers: { "Content-Type": "application/json" },
+            data: JSON.stringify(payload),
+            onload: function(response) {
+                console.log(`[AutoSolver] ${model} -> HTTP ${response.status}`);
+
+                // Fail over to next model on 503 (high demand), 429 (quota), or 404
+                if (response.status === 503 || response.status === 429 || response.status === 404) {
+                    console.warn(`[AutoSolver] ${model} unavailable (${response.status}).`);
+                    if (modelIndex + 1 < chain.length) {
+                        setTimeout(() => askGemini(promptText, modelIndex + 1), 400);
+                    } else {
+                        console.warn("[AutoSolver] All models busy. Retrying chain in 3s...");
+                        setStatus('All models busy, retrying...');
+                        geminiHistory.pop();
+                        updateThreadBadge();
+                        setTimeout(() => askGemini(promptText, 0), 3000);
+                    }
+                    return;
+                }
+
+                if (response.status !== 200) {
+                    console.error(`[AutoSolver] API Error ${response.status}:`, response.responseText);
+                    setStatus(`API Error ${response.status}`);
+                    geminiHistory.pop();
+                    updateThreadBadge();
+                    isBusy = false;
+                    return;
+                }
+
+                try {
+                    const data = JSON.parse(response.responseText);
+                    const answer = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+                    if (!answer) {
+                        console.error("[AutoSolver] Empty response:", data);
+                        setStatus('Empty AI response.');
+                        geminiHistory.pop();
+                        updateThreadBadge();
+                        isBusy = false;
+                        return;
+                    }
+
+                    console.log(`%c[AutoSolver] 💡 Answer (${model}):\n${answer}`, "color: #9ece6a; font-weight: bold;");
+                    geminiHistory.push({
+                        role: "model",
+                        parts: [{ text: answer }]
+                    });
+                    updateThreadBadge();
+
+                    injectAndSubmitAnswer(answer);
+                } catch (e) {
+                    console.error("[AutoSolver] JSON Parse Error:", e);
+                    setStatus('Parse Error.');
+                    geminiHistory.pop();
+                    updateThreadBadge();
+                    isBusy = false;
+                }
+            },
+            onerror: function(err) {
+                console.error("[AutoSolver] Network Error:", err);
+                setStatus('Network Error.');
+                geminiHistory.pop();
+                updateThreadBadge();
+                isBusy = false;
+            }
+        });
+    }
+
+    // =========================================================
+    // 7. REACT TEXTAREA INJECTION & DELAYED DUAL-UI SUBMIT
+    // =========================================================
+    function setTextareaValue(text) {
+        const textarea = document.querySelector('textarea[aria-label="Ô nhập chat"]') ||
+                         document.querySelector('.w-md-editor-text-input');
+        if (!textarea || textarea.disabled) return null;
+
+        textarea.focus();
+        const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
+        nativeSetter.call(textarea, text);
+        textarea.dispatchEvent(new Event('input', { bubbles: true }));
+        textarea.dispatchEvent(new Event('change', { bubbles: true }));
+        return textarea;
+    }
+
+    function findAltSendButton() {
+        return document.querySelector('button.w-send-btn--active[aria-label="Gửi tin nhắn"]') ||
+               document.querySelector('button.w-send-btn[aria-label="Gửi tin nhắn"]') ||
+               document.querySelector('button[aria-label="Gửi tin nhắn"]') ||
+               document.querySelector('button.w-send-btn--active') ||
+               document.querySelector('button.w-send-btn');
+    }
+
+    function injectAndSubmitAnswer(text, attempt = 0) {
+        if (lessonCompleted || isRateLimited || !isRunning) {
+            isBusy = false;
+            return;
+        }
+
+        // Save in case this send triggers `chat_rate_limit_exceeded`
+        lastSubmittedText = text;
+
+        const effectiveDelaySec = attempt === 0 ? getEffectiveDelaySec() : 0;
+        const delayMs = Math.round(effectiveDelaySec * 1000);
+        if (attempt === 0 && delayMs > 0) {
+            const modeTag = randomDelayEnabled ? ' [random]' : '';
+            const delayLabel = pickRandom(DELAY_STATUS_TEMPLATES)(effectiveDelaySec.toFixed(1));
+            setStatus(delayLabel);
+            console.log(`[AutoSolver] ⏱️ ${delayLabel}${modeTag}`);
+        } else {
+            setStatus('Injecting answer...');
+        }
+
+        if (sendDelayTimer) clearTimeout(sendDelayTimer);
+        sendDelayTimer = setTimeout(() => {
+            sendDelayTimer = null;
+            if (lessonCompleted || isRateLimited || !isRunning) {
+                isBusy = false;
+                return;
+            }
+
+            const textarea = setTextareaValue(text);
+            if (!textarea) {
+                if (attempt < 5) {
+                    setTimeout(() => injectAndSubmitAnswer(text, attempt + 1), 600);
+                    return;
+                }
+                console.error("[AutoSolver] Textarea missing or disabled.");
+                setStatus("Textarea not ready!");
+                isBusy = false;
+                return;
+            }
+
+            // Short tick for React to register the input event and enable the send button
+            setTimeout(() => {
+                if (lessonCompleted || isRateLimited || !isRunning) {
+                    isBusy = false;
+                    return;
+                }
+
+                // 1. Original send button lookup (kept intact)
+                const sendSvg = document.querySelector('svg[data-icon="edit"]') ||
+                                document.querySelector('svg[data-icon="send"]') ||
+                                document.querySelector('.w-md-editor-text-input')?.parentElement?.querySelector('svg');
+
+                if (sendSvg) {
+                    const clickTarget = sendSvg.closest('button') || sendSvg;
+                    clickTarget.click();
+                    console.log("[AutoSolver] ✅ Submitted via primary selector.");
+                    setStatus('Submitted! Waiting...');
+
+                    // Verify textarea cleared; if not, fall back to `.w-send-btn`
+                    setTimeout(() => {
+                        if (!isRateLimited && textarea.value && textarea.value.trim() === text.trim()) {
+                            const altBtn = findAltSendButton();
+                            if (altBtn && !altBtn.disabled) {
+                                altBtn.click();
+                                console.log("[AutoSolver] ✅ Primary click didn't send; submitted via fallback .w-send-btn.");
+                                setStatus('Submitted! Waiting...');
+                            }
+                        }
+                        isBusy = false;
+                    }, 600);
+                    return;
+                }
+
+                // 2. Fallback: New composer UI (`button.w-send-btn[aria-label="Gửi tin nhắn"]`)
+                const altBtn = findAltSendButton();
+                if (altBtn && !altBtn.disabled) {
+                    altBtn.click();
+                    console.log("[AutoSolver] ✅ Submitted via fallback .w-send-btn.");
+                    setStatus('Submitted! Waiting...');
+                } else {
+                    console.warn("[AutoSolver] Neither primary nor fallback submit button found; text is pasted in box.");
+                    setStatus('Pasted! Submit manually.');
+                }
+                isBusy = false;
+            }, 250);
+        }, attempt === 0 ? delayMs : 0);
+    }
+})();
